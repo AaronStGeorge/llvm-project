@@ -1,0 +1,34 @@
+--- !WASM
+FileHeader:
+  Version:         0x1
+Sections:
+  - Type:            TYPE
+    Signatures:
+      - Index:           0
+        ParamTypes:      [ I32 ]
+        ReturnTypes:     [ I32 ]
+      - Index:           1
+        ParamTypes:      [ I32 ]
+        ReturnTypes:     [ I64 ]
+  - Type:            IMPORT
+    Imports:
+      - Module:          env
+        Field:           observe
+        Kind:            FUNCTION
+        SigIndex:        0
+  - Type:            FUNCTION
+    FunctionTypes:   [ 0, 1 ]
+  - Type:            EXPORT
+    Exports:
+      - Name:            choose
+        Kind:            FUNCTION
+        Index:           1
+  - Type:            CODE
+    Functions:
+      - Index:           1
+        Locals:          []
+        Body:            4107410920001B10000B
+      - Index:           2
+        Locals:          []
+        Body:            4207420920001B0B
+...
