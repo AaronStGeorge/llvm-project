@@ -20,6 +20,7 @@ struct WasmBinaryEncoding {
   /// Byte encodings for Wasm instructions.
   struct OpCode {
     // Control instructions.
+    static constexpr std::byte nop{0x01};
     static constexpr std::byte block{0x02};
     static constexpr std::byte loop{0x03};
     static constexpr std::byte ifOpCode{0x04};
@@ -28,6 +29,9 @@ struct WasmBinaryEncoding {
     static constexpr std::byte branchIf{0x0D};
     static constexpr std::byte returnOpCode{0x0F};
     static constexpr std::byte call{0x10};
+
+    // Parametric instructions.
+    static constexpr std::byte select{0x1B};
 
     // Locals, globals, constants.
     static constexpr std::byte localGet{0x20};
