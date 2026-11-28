@@ -29,6 +29,9 @@ struct WasmBinaryEncoding {
     static constexpr std::byte returnOpCode{0x0F};
     static constexpr std::byte call{0x10};
 
+    // Parametric instructions.
+    static constexpr std::byte select{0x1B};
+
     // Locals, globals, constants.
     static constexpr std::byte localGet{0x20};
     static constexpr std::byte localSet{0x21};

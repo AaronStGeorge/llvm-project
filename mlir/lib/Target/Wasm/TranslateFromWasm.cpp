@@ -217,6 +217,9 @@ public:
   /// @return Failure or the vector of popped values.
   parsed_values_t popOperands(TypeRange operandTypes, Location *opLoc);
 
+  /// Inspect an operand's type at a zero-based depth in the current frame.
+  FailureOr<Type> peekOperandType(size_t depth, Location opLoc) const;
+
   /// Push the results of an operation to the stack so they can be used in a
   /// following operation.
   /// @param results The list of results of the operation
@@ -432,6 +435,10 @@ public:
 
     inline auto popOperands(TypeRange operandTypes) {
       return exprParser.popOperands(operandTypes);
+    }
+
+    FailureOr<Type> peekOperandType(size_t depth) {
+      return exprParser.valueStack.peekOperandType(depth, getCurrentOpLoc());
     }
 
     inline auto &symbols() { return exprParser.symbols; }
@@ -966,6 +973,14 @@ parsed_values_t ValueStack::popOperands(TypeRange operandTypes,
   return res;
 }
 
+FailureOr<Type> ValueStack::peekOperandType(size_t depth,
+                                            Location opLoc) const {
+  size_t frameStart = labelLevel.empty() ? 0 : labelLevel.back().stackIdx;
+  if (values.size() <= frameStart || depth >= values.size() - frameStart)
+    return emitError(opLoc, "not enough operands in the current stack frame");
+  return values[values.size() - 1 - depth].getType();
+}
+
 LogicalResult ValueStack::pushResults(ValueRange results, Location *opLoc) {
   LDBG() << "Pushing to ValueStack\n"
          << "  Elements(s) to push: " << results.size() << "\n"
@@ -1203,6 +1218,25 @@ parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::call>,
   auto callOp =
       FuncCallOp::create(builder, loc, resTypes, callee.symbol, *inOperands);
   return ParsedInstruction{SmallVector<Value>(callOp.getResults())};
+}
+
+parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::select>,
+                    OpBuilder &builder,
+                    ExpressionParser::ExprParserProxy &exprParser) {
+  // The stack holds true value, false value, then the i32 condition.
+  FailureOr<Type> valueType = exprParser.peekOperandType(/*depth=*/2);
+  if (failed(valueType))
+    return failure();
+  Location loc = exprParser.getCurrentOpLoc();
+  if (isWasmRefType(*valueType))
+    return emitError(loc, "untyped select requires a numeric or vector type");
+  auto operands =
+      exprParser.popOperands({*valueType, *valueType, builder.getI32Type()});
+  if (failed(operands))
+    return failure();
+  auto selectOp = SelectOp::create(builder, loc, *valueType, (*operands)[0],
+                                   (*operands)[1], (*operands)[2]);
+  return ParsedInstruction{{selectOp.getResult()}};
 }
 
 parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::localGet>,
