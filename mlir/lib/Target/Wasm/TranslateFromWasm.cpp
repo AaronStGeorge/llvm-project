@@ -273,8 +273,10 @@ class ExpressionParser {
 public:
   using locals_t = SmallVector<local_val_t>;
   ExpressionParser(ParserHead &parser, WasmModuleSymbolTables const &symbols,
-                   ArrayRef<local_val_t> initLocal)
-      : parser{parser}, symbols{symbols}, locals{initLocal} {}
+                   ArrayRef<local_val_t> initLocal,
+                   WasmImportOptions::InstructionCallback callback = {})
+      : parser{parser}, symbols{symbols}, locals{initLocal},
+        instructionCallback(callback) {}
 
 private:
   inline parsed_inst_t dispatchToInstParser(std::byte opCode,
@@ -377,6 +379,16 @@ public:
                        "extra values on operand stack at function end: ")
              << valueStack.size();
     return results;
+  }
+
+  void notifyInstruction(OpBuilder &builder, std::byte opcode,
+                         bool syntheticReturn = false) {
+    if (!instructionCallback)
+      return;
+    Location loc = getCurrentOpLoc();
+    OpBuilder::InsertionGuard guard(builder);
+    instructionCallback(builder, loc, cast<FileLineColLoc>(loc).getColumn(),
+                        std::to_integer<uint8_t>(opcode), syntheticReturn);
   }
 
   LogicalResult pushResults(ValueRange results) {
@@ -509,6 +521,7 @@ private:
   WasmModuleSymbolTables const &symbols;
   locals_t locals;
   ValueStack valueStack;
+  WasmImportOptions::InstructionCallback instructionCallback;
 };
 
 class ParserHead {
@@ -727,8 +740,8 @@ public:
     return eParser.parse(builder);
   }
 
-  LogicalResult parseCodeFor(FuncOp func,
-                             WasmModuleSymbolTables const &symbols) {
+  LogicalResult parseCodeFor(FuncOp func, WasmModuleSymbolTables const &symbols,
+                             WasmImportOptions::InstructionCallback callback) {
     SmallVector<local_val_t> locals{};
     // Populating locals with function argument
     Block &block = func.getBody().front();
@@ -771,7 +784,7 @@ public:
         locals.push_back(local.getResult());
       }
     }
-    ExpressionParser expressionParser{cParser, symbols, locals};
+    ExpressionParser expressionParser{cParser, symbols, locals, callback};
     parsed_values_t res = expressionParser.parse(builder);
     if (failed(res))
       return failure();
@@ -790,6 +803,11 @@ public:
           expressionParser.popFunctionResults(func.getResultTypes());
       if (failed(returnOperands))
         return failure();
+      // The final end has been consumed, but currentOpLoc still identifies its
+      // byte. Keep this synthetic return distinct from explicit return opcodes.
+      expressionParser.notifyInstruction(
+          builder, WasmBinaryEncoding::OpCode::returnOpCode,
+          /*syntheticReturn=*/true);
       ReturnOp::create(builder, func->getLoc(), *returnOperands);
     }
     return success();
@@ -1049,6 +1067,10 @@ ExpressionParser::parse(OpBuilder &builder,
     if (last.flow == InstructionFlow::NoFallthrough)
       return emitError(*currentOpLoc,
                        "unreachable instructions are not supported");
+    // Observe the original opcode before drop erases its stack effect or
+    // br_table expands into several operations. Recursive structured parsing
+    // will update currentOpLoc, so record the boundary before dispatch.
+    notifyInstruction(builder, *opCode);
     parsed_inst_t parsed = dispatchToInstParser(*opCode, builder);
     if (failed(parsed))
       return failure();
@@ -2173,8 +2195,10 @@ private:
   }
 
 public:
-  WasmBinaryParser(llvm::SourceMgr &sourceMgr, MLIRContext *ctx)
+  WasmBinaryParser(llvm::SourceMgr &sourceMgr, MLIRContext *ctx,
+                   const WasmImportOptions &options)
       : builder{ctx}, ctx{ctx},
+        instructionCallback(options.instructionCallback),
         diagnosticHandler(ctx,
                           [this](Diagnostic &diag) { return peekDiag(diag); }) {
     ctx->loadAllAvailableDialects();
@@ -2272,6 +2296,7 @@ private:
   SectionRegistry registry;
   size_t firstInternalFuncID{0};
   bool isValid{true};
+  WasmImportOptions::InstructionCallback instructionCallback;
   // Import can be followed by raising/verifying in the same context. Remove the
   // handler with the parser so later errors never write through a dangling
   // this.
@@ -2478,16 +2503,17 @@ LogicalResult WasmBinaryParser::parseSectionItem<WasmSectionType::CODE>(
   auto funcOp =
       dyn_cast<FuncOp>(SymbolTable::lookupSymbolIn(mOp, symRef.symbol));
   assert(funcOp);
-  if (failed(ph.parseCodeFor(funcOp, symbols)))
+  if (failed(ph.parseCodeFor(funcOp, symbols, instructionCallback)))
     return failure();
   return success();
 }
 } // namespace
 
 namespace mlir::wasm {
-OwningOpRef<ModuleOp> importWebAssemblyToModule(llvm::SourceMgr &source,
-                                                MLIRContext *context) {
-  WasmBinaryParser wBN{source, context};
+OwningOpRef<ModuleOp>
+importWebAssemblyToModule(llvm::SourceMgr &source, MLIRContext *context,
+                          const WasmImportOptions &options) {
+  WasmBinaryParser wBN{source, context, options};
   ModuleOp mOp = wBN.getModule();
   if (mOp)
     return {mOp};
