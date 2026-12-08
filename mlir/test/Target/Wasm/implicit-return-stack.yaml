@@ -1,0 +1,46 @@
+# Implicit return uses the complete operand stack, not the final opcode results.
+# RUN: yaml2obj %s -o - | mlir-translate --import-wasm | FileCheck %s
+# RUN: yaml2obj %s -o - | mlir-translate --import-wasm | mlir-opt --raise-wasm-mlir --mem2reg --canonicalize | FileCheck %s --check-prefix=RAISED
+
+# CHECK-LABEL: wasmssa.func @func_0
+# CHECK: %[[RESULT:.*]] = wasmssa.const 42 : i32
+# CHECK: wasmssa.local_set
+# CHECK: wasmssa.return %[[RESULT]] : i32
+# CHECK-LABEL: wasmssa.func @func_1
+# CHECK: %[[FIRST:.*]] = wasmssa.const 42 : i32
+# CHECK: %[[SECOND:.*]] = wasmssa.const 43 : i32
+# CHECK: wasmssa.return %[[FIRST]], %[[SECOND]] : i32, i32
+# RAISED-LABEL: func.func @func_0() -> i32
+# RAISED: %[[RESULT:.*]] = arith.constant 42 : i32
+# RAISED: return %[[RESULT]] : i32
+# RAISED-LABEL: func.func @func_1() -> (i32, i32)
+# RAISED-DAG: %[[FIRST:.*]] = arith.constant 42 : i32
+# RAISED-DAG: %[[SECOND:.*]] = arith.constant 43 : i32
+# RAISED: return %[[FIRST]], %[[SECOND]] : i32, i32
+
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: []
+        ReturnTypes: [I32]
+      - Index: 1
+        ParamTypes: []
+        ReturnTypes: [I32, I32]
+  - Type: FUNCTION
+    FunctionTypes: [0, 1]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals:
+          - Type: I32
+            Count: 1
+        # i32.const 42; i32.const 1; local.set 0; end
+        Body: 412A410121000B
+      - Index: 1
+        Locals: []
+        # i32.const 42; i32.const 43; end
+        Body: 412A412B0B

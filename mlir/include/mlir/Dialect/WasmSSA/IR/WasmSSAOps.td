@@ -605,6 +605,7 @@ def WasmSSA_MemOp : WasmSSA_Op<"memory", [SymbolName, Symbol]> {
   }];
 
   let assemblyFormat = "(`exported` $exported^)? $sym_name $limits attr-dict";
+  let hasVerifier = 1;
 }
 
 def WasmSSA_MemImportOp
@@ -636,6 +637,67 @@ def WasmSSA_MemImportOp
       }
    }];
   let assemblyFormat = "$importName `from` $moduleName `as` $sym_name $limits attr-dict";
+  let hasVerifier = 1;
+}
+
+// Addresses and offsets retain their memory32 meaning; alignment is only an
+// encoded hint and does not promise the runtime address is naturally aligned.
+// Do not declare only a read effect: generic DCE may erase unused reads, whereas
+// an unused Wasm load must still trap on an out-of-bounds address.
+def WasmSSA_LoadOp : WasmSSA_Op<"load", [
+    DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
+  let summary = "Read a scalar from little-endian WebAssembly linear memory";
+  let description = [{
+    Add the unsigned i32 address to the unsigned memory32 offset without
+    wrapping, bounds-check the complete byte range, and read little-endian
+    bytes. Narrow integer reads extend according to `is_signed`. The alignment
+    immediate is a base-two exponent, not a runtime alignment requirement.
+    An out-of-bounds access traps, so this operation is not speculatable.
+
+    ```mlir
+    %v = wasmssa.load @mem_0[%addr] bytes 2 offset 7 align 0 signed true : i32
+    ```
+  }];
+  let arguments = (ins FlatSymbolRefAttr:$memory, I32:$address,
+                       I64Attr:$offset, I32Attr:$alignment, I32Attr:$bytes,
+                       BoolAttr:$is_signed);
+  let results = (outs WasmSSA_NumericType:$result);
+  let assemblyFormat = [{
+    $memory `[` $address `]` `bytes` $bytes `offset` $offset
+    `align` $alignment `signed` $is_signed attr-dict `:` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
+def WasmSSA_StoreOp : WasmSSA_Op<"store", [MemoryEffects<[MemWrite]>,
+    DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
+  let summary = "Write a scalar to little-endian WebAssembly linear memory";
+  let description = [{
+    The effective address is the nonwrapping unsigned sum of address and
+    offset. Bounds-check the complete byte range before any byte is written.
+    Narrow integer stores retain the low bits. Accesses need not be aligned;
+    `alignment` records only the encoded base-two alignment hint.
+
+    ```mlir
+    wasmssa.store @mem_0[%addr], %v bytes 2 offset 7 align 0 : i32
+    ```
+  }];
+  let arguments = (ins FlatSymbolRefAttr:$memory, I32:$address,
+                       WasmSSA_NumericType:$value, I64Attr:$offset,
+                       I32Attr:$alignment, I32Attr:$bytes);
+  let assemblyFormat = [{
+    $memory `[` $address `]` `,` $value `bytes` $bytes `offset` $offset
+    `align` $alignment attr-dict `:` type($value)
+  }];
+  let hasVerifier = 1;
+}
+
+def WasmSSA_MemorySizeOp : WasmSSA_Op<"memory_size", [MemoryEffects<[MemRead]>,
+    DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
+  let summary = "Return the current linear-memory size in 65536-byte pages";
+  let arguments = (ins FlatSymbolRefAttr:$memory);
+  let results = (outs I32:$result);
+  let assemblyFormat = "$memory attr-dict `:` type($result)";
 }
 
 def WasmSSA_TableOp : WasmSSA_Op<"table", [SymbolName, Symbol]> {

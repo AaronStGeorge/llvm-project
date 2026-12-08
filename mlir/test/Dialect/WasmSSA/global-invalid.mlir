@@ -95,3 +95,37 @@ module {
     wasmssa.return
   }
 }
+
+// -----
+
+module {
+  wasmssa.func @f() -> i32 {
+    // expected-error@+1 {{symbol @missing is undefined}}
+    %v = wasmssa.global_get @missing : i32
+    wasmssa.return %v : i32
+  }
+}
+
+// -----
+
+module {
+  wasmssa.func @f() -> i32 {
+    // expected-error@+1 {{symbol @f is not a global symbol}}
+    %v = wasmssa.global_get @f : i32
+    wasmssa.return %v : i32
+  }
+}
+
+// -----
+
+module {
+  wasmssa.global @global i64 mutable : {
+    %zero = wasmssa.const 0 : i64
+    wasmssa.return %zero : i64
+  }
+  wasmssa.func @f() -> i32 {
+    // expected-error@+1 {{global.get result type does not match target global type}}
+    %v = wasmssa.global_get @global : i32
+    wasmssa.return %v : i32
+  }
+}

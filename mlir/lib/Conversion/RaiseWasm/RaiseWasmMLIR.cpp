@@ -23,6 +23,7 @@
 #include "mlir/Dialect/WasmSSA/IR/WasmSSAInterfaces.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinDialect.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/Passes.h"
@@ -123,9 +124,6 @@ using WasmRemSIOpConversion = OpMappingConversion<RemSIOp, arith::RemSIOp>;
 using WasmRemUIOpConversion = OpMappingConversion<RemUIOp, arith::RemUIOp>;
 using WasmReinterpretOpConversion =
     OpMappingConversion<ReinterpretOp, arith::BitcastOp>;
-using WasmShLOpConversion = OpMappingConversion<ShLOp, arith::ShLIOp>;
-using WasmShRSOpConversion = OpMappingConversion<ShRSOp, arith::ShRSIOp>;
-using WasmShRUOpConversion = OpMappingConversion<ShRUOp, arith::ShRUIOp>;
 using WasmXOrOpConversion = OpMappingConversion<XOrOp, arith::XOrIOp>;
 using WasmNegOpConversion = OpMappingConversion<NegOp, arith::NegFOp>;
 using WasmCopySignOpConversion =
@@ -140,11 +138,46 @@ using WasmTruncOpConversion = OpMappingConversion<TruncOp, math::TruncOp>;
 using WasmSqrtOpConversion = OpMappingConversion<SqrtOp, math::SqrtOp>;
 using WasmWrapOpConversion = OpMappingConversion<WrapOp, arith::TruncIOp>;
 
+/// Wasm reduces the shift count modulo the integer width. Arith shifts instead
+/// produce poison when the count is at least the width, so mask before raising:
+///
+///   %r = wasmssa.shl %value by %count bits : i32
+///
+/// becomes
+///
+///   %mask = arith.constant 31 : i32
+///   %count32 = arith.andi %count, %mask : i32
+///   %r = arith.shli %value, %count32 : i32
+///
+/// This also handles negative counts, interpreted as unsigned Wasm bit
+/// patterns.
+template <typename SourceOp, typename TargetOp>
+struct ShiftOpConversion : OpConversionPattern<SourceOp> {
+  using OpConversionPattern<SourceOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(SourceOp srcOp, typename SourceOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type type = srcOp.getType();
+    Location loc = srcOp.getLoc();
+    auto mask = arith::ConstantOp::create(
+        rewriter, loc,
+        rewriter.getIntegerAttr(type, type.getIntOrFloatBitWidth() - 1));
+    auto count = arith::AndIOp::create(rewriter, loc, adaptor.getBits(), mask);
+    rewriter.replaceOpWithNewOp<TargetOp>(srcOp, adaptor.getVal(), count);
+    return success();
+  }
+};
+
+using WasmShLOpConversion = ShiftOpConversion<ShLOp, arith::ShLIOp>;
+using WasmShRSOpConversion = ShiftOpConversion<ShRSOp, arith::ShRSIOp>;
+using WasmShRUOpConversion = ShiftOpConversion<ShRUOp, arith::ShRUIOp>;
+
 /// Lower a rotate to a series of bitwise operations. Intended for us
 /// in dialects that do not natively support rotate operations.
 ///
-/// Result stays in the wasm dialect. It will then subsequently be lowered to
-/// the target dialect.
+/// The explicitly masked shifts use arith operations directly; the remaining
+/// Wasm arithmetic is subsequently raised by the other patterns.
 ///
 /// The rotate will be lowered to a pattern like so:
 ///
@@ -203,8 +236,10 @@ struct RotateOpConversion : OpConversionPattern<SourceOp> {
   }
 };
 
-using WasmRotrOpConversion = RotateOpConversion<RotrOp, ShRUOp, ShLOp>;
-using WasmRotlOpConversion = RotateOpConversion<RotlOp, ShLOp, ShRUOp>;
+using WasmRotrOpConversion =
+    RotateOpConversion<RotrOp, arith::ShRUIOp, arith::ShLIOp>;
+using WasmRotlOpConversion =
+    RotateOpConversion<RotlOp, arith::ShLIOp, arith::ShRUIOp>;
 
 template <typename SourceOp, typename TargetOp, typename AttrType,
           typename ValType, ValType flag>
@@ -356,7 +391,11 @@ struct WasmExtendLowBitsOpConversion : OpConversionPattern<ExtendLowBitsSOp> {
   matchAndRewrite(ExtendLowBitsSOp extendLowBytesSOp,
                   ExtendLowBitsSOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto truncWidth = extendLowBytesSOp.getBitsToTake().getInt();
+    // Imported widths are unsigned attributes; textual IR may use signless
+    // attributes. Read the validated APInt rather than getInt(), which asserts
+    // on unsigned attributes even for the valid widths 8, 16 and 32.
+    auto truncWidth =
+        extendLowBytesSOp.getBitsToTake().getValue().getLimitedValue();
     auto truncation = arith::TruncIOp::create(
         rewriter, extendLowBytesSOp->getLoc(),
         rewriter.getIntegerType(truncWidth), adaptor.getInput());
@@ -704,16 +743,184 @@ struct WasmGlobalSetOpConversion : OpConversionPattern<GlobalSetOp> {
   }
 };
 
+struct WasmGlobalGetOpConversion : OpConversionPattern<GlobalGetOp> {
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(GlobalGetOp op, GlobalGetOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto memory = memref::GetGlobalOp::create(
+        rewriter, op.getLoc(), MemRefType::get({1}, op.getType()),
+        op.getGlobal());
+    auto zero = arith::ConstantIndexOp::create(rewriter, op.getLoc(), 0);
+    rewriter.replaceOpWithNewOp<memref::LoadOp>(op, memory, ValueRange{zero});
+    return success();
+  }
+};
+
+constexpr uint64_t wasmPageBytes = 65536;
+
+// A memory is a byte array, not a slot holding a separately allocated memref.
+// The defined minimum is in Wasm pages. This fixed-memory lowering deliberately
+// leaves memory.grow unsupported; memory.size observes the declared byte array.
+FailureOr<MemRefType> getFixedMemoryType(Operation *op,
+                                         FlatSymbolRefAttr memory,
+                                         PatternRewriter &rewriter) {
+  Operation *definition = SymbolTable::lookupNearestSymbolFrom(op, memory);
+  if (auto declared = dyn_cast_or_null<MemOp>(definition)) {
+    // MemOp verification already bounds both limits to valid memory32 pages.
+    auto limits = declared.getLimits();
+    return MemRefType::get(
+        {static_cast<int64_t>(limits.getMin() * wasmPageBytes)},
+        rewriter.getI8Type());
+  }
+  // Conversion can encounter a use before or after the defining memory has
+  // been replaced. Both shapes name exactly the same fixed byte storage.
+  if (auto global = dyn_cast_or_null<memref::GlobalOp>(definition)) {
+    auto type = global.getType();
+    if (type.getRank() == 1 && type.hasStaticShape() &&
+        type.getElementType().isSignlessInteger(8))
+      return type;
+  }
+  (void)rewriter.notifyMatchFailure(op,
+                                    "requires a defined fixed memory32 memory");
+  return failure();
+}
+
+// Check the complete access before producing any load or store. Wasm effective
+// addresses do not wrap at 32 bits: extend the unsigned address first, then add
+// the u32 offset and access width in i64. Even the largest address and offset
+// fit without overflowing this sum. A failed assertion traps before any byte
+// of a partly out-of-bounds store can modify memory.
+//
+// For a one-page memory and `load @m[%a] bytes 4 offset 3`, the relevant IR is:
+//   %wide = arith.extui %a : i32 to i64
+//   %base = arith.addi %wide, %c3_i64 : i64
+//   %end = arith.addi %base, %c4_i64 : i64
+//   %ok = arith.cmpi ule, %end, %c65536_i64 : i64
+//   cf.assert %ok, "WebAssembly memory access out of bounds"
+// Only after this assertion are byte indices and accesses emitted. This shape
+// is checked by wasm-memory-access-to-memref.mlir.
+Value checkedAddress(Location loc, Value address, uint64_t offset,
+                     unsigned bytes, MemRefType memoryType,
+                     PatternRewriter &rewriter) {
+  Value wide =
+      arith::ExtUIOp::create(rewriter, loc, rewriter.getI64Type(), address);
+  Value offsetValue = arith::ConstantIntOp::create(rewriter, loc, offset, 64);
+  Value base = arith::AddIOp::create(rewriter, loc, wide, offsetValue);
+  Value width = arith::ConstantIntOp::create(rewriter, loc, bytes, 64);
+  Value end = arith::AddIOp::create(rewriter, loc, base, width);
+  Value size =
+      arith::ConstantIntOp::create(rewriter, loc, memoryType.getDimSize(0), 64);
+  Value inBounds = arith::CmpIOp::create(rewriter, loc,
+                                         arith::CmpIPredicate::ule, end, size);
+  cf::AssertOp::create(rewriter, loc, inBounds,
+                       "WebAssembly memory access out of bounds");
+  return base;
+}
+
+Value byteIndex(Location loc, Value base, unsigned byte,
+                PatternRewriter &rewriter) {
+  Value offset = arith::ConstantIntOp::create(rewriter, loc, byte, 64);
+  Value address = arith::AddIOp::create(rewriter, loc, base, offset);
+  return arith::IndexCastUIOp::create(rewriter, loc, rewriter.getIndexType(),
+                                      address);
+}
+
+struct WasmLoadOpConversion : OpConversionPattern<LoadOp> {
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(LoadOp op, LoadOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto memoryType = getFixedMemoryType(op, op.getMemoryAttr(), rewriter);
+    if (failed(memoryType))
+      return failure();
+    Location loc = op.getLoc();
+    Value base = checkedAddress(loc, adaptor.getAddress(), op.getOffset(),
+                                op.getBytes(), *memoryType, rewriter);
+    Value memory =
+        memref::GetGlobalOp::create(rewriter, loc, *memoryType, op.getMemory());
+    Type resultType = op.getResult().getType();
+    unsigned bits = resultType.getIntOrFloatBitWidth();
+    Type integerType = rewriter.getIntegerType(bits);
+    Value assembled = arith::ConstantIntOp::create(rewriter, loc, 0, bits);
+    // Byte accesses implement little-endian order on every host and require no
+    // alignment beyond one byte. The Wasm alignment immediate is only a hint.
+    for (unsigned byte = 0; byte < op.getBytes(); ++byte) {
+      Value index = byteIndex(loc, base, byte, rewriter);
+      Value part =
+          memref::LoadOp::create(rewriter, loc, memory, ValueRange{index});
+      part = arith::ExtUIOp::create(rewriter, loc, integerType, part);
+      Value shift = arith::ConstantIntOp::create(rewriter, loc, byte * 8, bits);
+      part = arith::ShLIOp::create(rewriter, loc, part, shift);
+      assembled = arith::OrIOp::create(rewriter, loc, assembled, part);
+    }
+    if (isa<FloatType>(resultType)) {
+      assembled =
+          arith::BitcastOp::create(rewriter, loc, resultType, assembled);
+    } else if (op.getIsSigned() && op.getBytes() * 8 < bits) {
+      Type narrowType = rewriter.getIntegerType(op.getBytes() * 8);
+      Value narrow =
+          arith::TruncIOp::create(rewriter, loc, narrowType, assembled);
+      assembled = arith::ExtSIOp::create(rewriter, loc, resultType, narrow);
+    }
+    rewriter.replaceOp(op, assembled);
+    return success();
+  }
+};
+
+struct WasmStoreOpConversion : OpConversionPattern<StoreOp> {
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(StoreOp op, StoreOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto memoryType = getFixedMemoryType(op, op.getMemoryAttr(), rewriter);
+    if (failed(memoryType))
+      return failure();
+    Location loc = op.getLoc();
+    Value base = checkedAddress(loc, adaptor.getAddress(), op.getOffset(),
+                                op.getBytes(), *memoryType, rewriter);
+    Value memory =
+        memref::GetGlobalOp::create(rewriter, loc, *memoryType, op.getMemory());
+    Value value = adaptor.getValue();
+    unsigned bits = value.getType().getIntOrFloatBitWidth();
+    if (isa<FloatType>(value.getType()))
+      value = arith::BitcastOp::create(rewriter, loc,
+                                       rewriter.getIntegerType(bits), value);
+    for (unsigned byte = 0; byte < op.getBytes(); ++byte) {
+      Value shift = arith::ConstantIntOp::create(rewriter, loc, byte * 8, bits);
+      Value part = arith::ShRUIOp::create(rewriter, loc, value, shift);
+      part = arith::TruncIOp::create(rewriter, loc, rewriter.getI8Type(), part);
+      Value index = byteIndex(loc, base, byte, rewriter);
+      memref::StoreOp::create(rewriter, loc, part, memory, ValueRange{index});
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+struct WasmMemorySizeOpConversion : OpConversionPattern<MemorySizeOp> {
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(MemorySizeOp op, MemorySizeOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto memoryType = getFixedMemoryType(op, op.getMemoryAttr(), rewriter);
+    if (failed(memoryType))
+      return failure();
+    rewriter.replaceOpWithNewOp<arith::ConstantIntOp>(
+        op, memoryType->getDimSize(0) / wasmPageBytes, 32);
+    return success();
+  }
+};
+
 struct WasmMemoryOpConversion : OpConversionPattern<MemOp> {
   using Base::Base;
 
   LogicalResult
   matchAndRewrite(MemOp memOp, MemOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto loc = memOp.getLoc();
-    auto bufferType =
-        MemRefType::get({ShapedType::kDynamic}, rewriter.getI8Type());
-    auto bufferPtrType = MemRefType::get({1}, bufferType);
+    auto limits = memOp.getLimits();
+    int64_t byteCount = limits.getMin() * wasmPageBytes;
+    auto bufferType = MemRefType::get({byteCount}, rewriter.getI8Type());
     auto memVisibility = memOp.getVisibility();
     // Convert to StringAttr since memref::GlobalOp expects visibility as a
     // string attribute.
@@ -725,32 +932,17 @@ struct WasmMemoryOpConversion : OpConversionPattern<MemOp> {
     else
       visAttr = mlir::StringAttr::get(memOp->getContext(), "nested");
 
-    auto memPtr = rewriter.replaceOpWithNewOp<memref::GlobalOp>(
-        memOp, memOp.getSymNameAttr(), visAttr, TypeAttr::get(bufferPtrType),
-        /*initialValue*/ rewriter.getUnitAttr(),
+    auto tensorType = RankedTensorType::get({byteCount}, rewriter.getI8Type());
+    auto initialValue =
+        byteCount == 0
+            ? DenseElementsAttr::get(tensorType, ArrayRef<Attribute>{})
+            : DenseElementsAttr::get(
+                  tensorType,
+                  ArrayRef<Attribute>{rewriter.getI8IntegerAttr(0)});
+    rewriter.replaceOpWithNewOp<memref::GlobalOp>(
+        memOp, memOp.getSymNameAttr(), visAttr, TypeAttr::get(bufferType),
+        /*initialValue*/ initialValue,
         /*constant*/ UnitAttr{}, /*alignment*/ IntegerAttr{});
-    auto initializerName = (memPtr.getSymName() + "::initializer").str();
-    auto memInitializer =
-        func::FuncOp::create(rewriter, loc, initializerName,
-                             FunctionType::get(getContext(), {}, {}));
-    memInitializer->setAttr(rewriter.getStringAttr("initializer"),
-                            rewriter.getUnitAttr());
-    auto *initializerBody = memInitializer.addEntryBlock();
-    auto sip = rewriter.saveInsertionPoint();
-    rewriter.setInsertionPointToStart(initializerBody);
-    auto memRefPtr = memref::GetGlobalOp::create(
-        rewriter, loc, MemRefType::get({1}, bufferType), memPtr.getSymName());
-    auto alloc = memref::AllocOp::create(
-        rewriter, loc,
-        MemRefType::get({memOp.getLimits().getMin()}, rewriter.getI8Type()));
-    auto castOp =
-        memref::CastOp::create(rewriter, loc, bufferType, alloc.getResult());
-    auto idx = arith::ConstantIndexOp::create(rewriter, loc, 0);
-    memref::StoreOp::create(rewriter, loc, castOp.getResult(),
-                            memRefPtr.getResult(), ValueRange{idx.getResult()});
-    func::ReturnOp::create(rewriter, loc);
-    rewriter.restoreInsertionPoint(sip);
-    func::CallOp::create(rewriter, loc, memInitializer);
     return success();
   }
 };
@@ -927,6 +1119,7 @@ void mlir::populateRaiseWasmMLIRConversionPatterns(
            WasmGeSIOpConversion,
            WasmGeUIOpConversion,
            WasmGlobalImportOpConverter,
+           WasmGlobalGetOpConversion,
            WasmGlobalSetOpConversion,
            WasmGlobalWithConstInitConversion,
            WasmGlobalWithGetGlobalInitConversion,
@@ -940,11 +1133,13 @@ void mlir::populateRaiseWasmMLIRConversionPatterns(
            WasmLocalGetConversion,
            WasmLocalSetConversion,
            WasmLocalTeeConversion,
+           WasmLoadOpConversion,
            WasmLtOpConversion,
            WasmLtSIOpConversion,
            WasmLtUIOpConversion,
            WasmMaxOpConversion,
            WasmMemoryOpConversion,
+           WasmMemorySizeOpConversion,
            WasmMinOpConversion,
            WasmMulOpConversion,
            WasmNeOpConversion,
@@ -964,6 +1159,7 @@ void mlir::populateRaiseWasmMLIRConversionPatterns(
            WasmShRUOpConversion,
            WasmSqrtOpConversion,
            WasmSubOpConversion,
+           WasmStoreOpConversion,
            WasmTruncOpConversion,
            WasmWrapOpConversion,
            WasmXOrOpConversion

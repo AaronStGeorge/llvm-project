@@ -252,7 +252,9 @@ wasmssa.func @branch_if_continue() -> i32 {
 // CHECK:         ^bb2:
 // CHECK:           %[[VAL_11:.*]] = memref.load %[[VAL_0]][] : memref<i32>
 // CHECK:           %[[VAL_12:.*]] = arith.constant 1 : i32
-// CHECK:           %[[VAL_13:.*]] = arith.shrui %[[VAL_11]], %[[VAL_12]] : i32
+// CHECK:           %[[MASK:.*]] = arith.constant 31 : i32
+// CHECK:           %[[COUNT:.*]] = arith.andi %[[VAL_12]], %[[MASK]] : i32
+// CHECK:           %[[VAL_13:.*]] = arith.shrui %[[VAL_11]], %[[COUNT]] : i32
 // CHECK:           cf.br ^bb3(%[[VAL_13]] : i32)
 // CHECK:         ^bb3(%[[VAL_14:.*]]: i32):
 // CHECK:           return %[[VAL_14]] : i32
@@ -323,7 +325,9 @@ wasmssa.func @if_else(%arg0: !wasmssa<local ref to i32>) -> i32 {
 // CHECK:           %[[VAL_5:.*]] = arith.constant 2 : i32
 // CHECK:           %[[VAL_6:.*]] = memref.load %[[VAL_0]][] : memref<i32>
 // CHECK:           %[[VAL_7:.*]] = arith.constant 1 : i32
-// CHECK:           %[[VAL_8:.*]] = arith.shrui %[[VAL_6]], %[[VAL_7]] : i32
+// CHECK:           %[[MASK:.*]] = arith.constant 31 : i32
+// CHECK:           %[[COUNT:.*]] = arith.andi %[[VAL_7]], %[[MASK]] : i32
+// CHECK:           %[[VAL_8:.*]] = arith.shrui %[[VAL_6]], %[[COUNT]] : i32
 // CHECK:           %[[VAL_9:.*]] = math.cttz %[[VAL_8]] : i32
 // CHECK:           %[[VAL_10:.*]] = arith.constant 0 : i32
 // CHECK:           %[[VAL_11:.*]] = arith.cmpi ne, %[[VAL_9]], %[[VAL_10]] : i32

@@ -1,14 +1,12 @@
+// Fixed memories use byte-sized zero initialization, including zero-page memory.
 // RUN: mlir-opt %s --raise-wasm-mlir | FileCheck %s
 
-"wasmssa.memory"() <{limits = !wasmssa<limit[17:]>, sym_name = "mem_0", sym_visibility = "nested"}> : () -> ()
+wasmssa.memory @mem_0 !wasmssa<limit[17:]>
+wasmssa.memory exported @one_page !wasmssa<limit[1:1]>
+wasmssa.memory @empty !wasmssa<limit[0:0]>
 
-// CHECK-LABEL:   memref.global "nested" @mem_0 : memref<1xmemref<?xi8>>
-
-// CHECK-LABEL:   func.func @"mem_0::initializer"() attributes {initializer} {
-// CHECK:           %[[VAL_0:.*]] = memref.get_global @mem_0 : memref<1xmemref<?xi8>>
-// CHECK:           %[[VAL_1:.*]] = memref.alloc() : memref<17xi8>
-// CHECK:           %[[VAL_2:.*]] = memref.cast %[[VAL_1]] : memref<17xi8> to memref<?xi8>
-// CHECK:           %[[VAL_3:.*]] = arith.constant 0 : index
-// CHECK:           memref.store %[[VAL_2]], %[[VAL_0]]{{\[}}%[[VAL_3]]] : memref<1xmemref<?xi8>>
-// CHECK:           return
-// CHECK:         func.call @"mem_0::initializer"() : () -> ()
+// CHECK: memref.global "nested" @mem_0 : memref<1114112xi8> = dense<0>
+// CHECK: memref.global "public" @one_page : memref<65536xi8> = dense<0>
+// CHECK: memref.global "nested" @empty : memref<0xi8> = dense<>
+// CHECK-NOT: memref.alloc
+// CHECK-NOT: initializer

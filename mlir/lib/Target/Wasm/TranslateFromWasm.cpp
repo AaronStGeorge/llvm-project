@@ -21,6 +21,7 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Target/Wasm/WasmBinaryEncoding.h"
 #include "mlir/Target/Wasm/WasmImporter.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/DebugLog.h"
 #include "llvm/Support/Endian.h"
@@ -365,6 +366,17 @@ public:
 
   parsed_values_t popOperands(TypeRange operandTypes) {
     return valueStack.popOperands(operandTypes, &currentOpLoc.value());
+  }
+
+  parsed_values_t popFunctionResults(TypeRange resultTypes) {
+    auto results = popOperands(resultTypes);
+    if (failed(results))
+      return failure();
+    if (!valueStack.empty())
+      return emitError(getCurrentOpLoc(),
+                       "extra values on operand stack at function end: ")
+             << valueStack.size();
+    return results;
   }
 
   LogicalResult pushResults(ValueRange results) {
@@ -759,7 +771,8 @@ public:
         locals.push_back(local.getResult());
       }
     }
-    parsed_values_t res = cParser.parseExpression(builder, symbols, locals);
+    ExpressionParser expressionParser{cParser, symbols, locals};
+    parsed_values_t res = expressionParser.parse(builder);
     if (failed(res))
       return failure();
     if (!cParser.end())
@@ -768,8 +781,17 @@ public:
     // An explicit return or a br targeting the implicit function label
     // already terminates the current block.
     Block *exitBlock = builder.getBlock();
-    if (!exitBlock->mightHaveTerminator())
-      ReturnOp::create(builder, func->getLoc(), *res);
+    if (!exitBlock->mightHaveTerminator()) {
+      // Implicit return consumes the whole operand stack, whose values need
+      // not be the last instruction's results. For example,
+      // `i32.const 42; i32.const 1; local.set 0; end` still returns 42 even
+      // though local.set produces no values.
+      auto returnOperands =
+          expressionParser.popFunctionResults(func.getResultTypes());
+      if (failed(returnOperands))
+        return failure();
+      ReturnOp::create(builder, func->getLoc(), *returnOperands);
+    }
     return success();
   }
 
@@ -848,6 +870,9 @@ FailureOr<uint32_t> ParserHead::parseLiteral<uint32_t>() {
   if (error)
     return emitError(getLocation(), error);
 
+  if (encodingSize > 5)
+    return emitError(getLocation(),
+                     "integer representation too long for 32 bits");
   if (std::isgreater(decoded, std::numeric_limits<uint32_t>::max()))
     return emitError(getLocation()) << "literal does not fit on 32 bits";
 
@@ -1127,6 +1152,31 @@ parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::ifOpCode>,
   return ParsedInstruction{SmallVector<Value>(successor->getArguments())};
 }
 
+// Branches count enclosing structured labels, including the implicit function
+// label. Resolve before consuming operands or adding synthetic CFG blocks.
+static FailureOr<Operation *> resolveBranchTarget(Block *block, uint32_t depth,
+                                                  Location loc,
+                                                  StringRef branchKind) {
+  Operation *target = block->getParentOp();
+  for (uint32_t i = 0; i < depth; ++i) {
+    if (!isa<LabelLevelOpInterface>(target))
+      return emitError(loc)
+             << "invalid " << branchKind << " label depth: " << depth;
+    target = target->getParentOp();
+  }
+  if (!isa<FuncOp, LabelLevelOpInterface>(target))
+    return emitError(loc) << "invalid " << branchKind
+                          << " label depth: " << depth;
+  return target;
+}
+
+static TypeRange getBranchPayloadTypes(Operation *target) {
+  if (auto function = dyn_cast<FuncOp>(target))
+    return TypeRange(function.getResultTypes());
+  return TypeRange(
+      cast<LabelLevelOpInterface>(target).getLabelTarget()->getArgumentTypes());
+}
+
 parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::branch>,
                     OpBuilder &builder,
                     ExpressionParser::ExprParserProxy &exprParser) {
@@ -1134,25 +1184,14 @@ parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::branch>,
   if (failed(depth))
     return failure();
   Location loc = exprParser.getCurrentOpLoc();
-  Operation *target = builder.getBlock()->getParentOp();
-  for (uint32_t i = 0; i < *depth; ++i) {
-    if (!isa<LabelLevelOpInterface>(target))
-      return emitError(loc, "invalid branch label depth: ") << *depth;
-    target = target->getParentOp();
-  }
-  auto func = dyn_cast<FuncOp>(target);
-  auto label = dyn_cast<LabelLevelOpInterface>(target);
-  if (!func && !label)
-    return emitError(loc, "invalid branch label depth: ") << *depth;
-
-  TypeRange inputTypes =
-      func ? TypeRange(func.getResultTypes())
-           : TypeRange(label.getLabelTarget()->getArgumentTypes());
-  auto branchArgs = exprParser.popOperands(inputTypes);
+  auto target = resolveBranchTarget(builder.getBlock(), *depth, loc, "branch");
+  if (failed(target))
+    return failure();
+  auto branchArgs = exprParser.popOperands(getBranchPayloadTypes(*target));
   if (failed(branchArgs))
     return failure();
 
-  if (func)
+  if (isa<FuncOp>(*target))
     ReturnOp::create(builder, loc, *branchArgs);
   else
     BranchOp::create(builder, loc, builder.getUI32IntegerAttr(*depth),
@@ -1166,27 +1205,117 @@ parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::branchIf>,
   auto level = exprParser.parser().parseLiteral<uint32_t>();
   if (failed(level))
     return failure();
+  Location loc = exprParser.getCurrentOpLoc();
   Block *curBlock = builder.getBlock();
   Region *curRegion = curBlock->getParent();
-  auto sip = builder.saveInsertionPoint();
-  Block *elseBlock = builder.createBlock(curRegion, curRegion->end());
+  auto target = resolveBranchTarget(curBlock, *level, loc, "branch");
+  if (failed(target))
+    return failure();
+
   auto condition = exprParser.popOperands(builder.getI32Type());
   if (failed(condition))
     return failure();
-  builder.restoreInsertionPoint(sip);
-  auto targetOp =
-      LabelBranchingOpInterface::getTargetOpFromBlock(curBlock, *level);
-  if (failed(targetOp))
-    return failure();
-  auto inputTypes = targetOp->getLabelTarget()->getArgumentTypes();
-  auto branchArgs = exprParser.popOperands(inputTypes);
+  auto branchArgs = exprParser.popOperands(getBranchPayloadTypes(*target));
   if (failed(branchArgs))
     return failure();
-  BranchIfOp::create(builder, exprParser.getCurrentOpLoc(), condition->front(),
-                     builder.getUI32IntegerAttr(*level), *branchArgs,
-                     elseBlock);
+
+  Block *elseBlock = builder.createBlock(curRegion, curRegion->end());
+  builder.setInsertionPointToEnd(curBlock);
+  if (isa<FuncOp>(*target)) {
+    // The implicit function label means conditional return. BranchIfOp only
+    // targets explicit block/loop labels, so represent this edge as an if whose
+    // taken arm returns directly. For example, a function-level br_if becomes:
+    //
+    //   wasmssa.if %condition : { wasmssa.return %result : i32 }> ^continue
+    // ^continue:
+    //   ...  // %result remains on the Wasm operand stack on the untaken edge.
+    auto ifOp =
+        IfOp::create(builder, loc, condition->front(), ValueRange{}, elseBlock);
+    builder.setInsertionPointToStart(ifOp.createIfBlock());
+    ReturnOp::create(builder, loc, *branchArgs);
+  } else {
+    BranchIfOp::create(builder, loc, condition->front(),
+                       builder.getUI32IntegerAttr(*level), *branchArgs,
+                       elseBlock);
+  }
   builder.setInsertionPointToStart(elseBlock);
   return ParsedInstruction{std::move(*branchArgs)};
+}
+
+parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::branchTable>,
+                    OpBuilder &builder,
+                    ExpressionParser::ExprParserProxy &exprParser) {
+  Location loc = exprParser.getCurrentOpLoc();
+  auto count = exprParser.parser().parseLiteral<uint32_t>();
+  if (failed(count))
+    return failure();
+
+  SmallVector<uint32_t> depths;
+  SmallVector<Operation *> targets;
+  SmallVector<Type> inputTypes;
+  // Validate every target, including the default, before changing the stack or
+  // constructing the decision chain. All br_table targets share a payload type.
+  for (uint64_t i = 0; i <= *count; ++i) {
+    auto depth = exprParser.parser().parseLiteral<uint32_t>();
+    if (failed(depth))
+      return failure();
+    auto target =
+        resolveBranchTarget(builder.getBlock(), *depth, loc, "branch table");
+    if (failed(target))
+      return failure();
+    TypeRange types = getBranchPayloadTypes(*target);
+    if (i == 0)
+      llvm::append_range(inputTypes, types);
+    else if (!llvm::equal(inputTypes, types))
+      return emitError(loc,
+                       "branch table targets have different payload types");
+    depths.push_back(*depth);
+    targets.push_back(*target);
+  }
+
+  auto selector = exprParser.popOperands(builder.getI32Type());
+  if (failed(selector))
+    return failure();
+  auto arguments = exprParser.popOperands(inputTypes);
+  if (failed(arguments))
+    return failure();
+
+  // Keep comparisons and fallthrough blocks in the original region, so label
+  // depths stay unchanged. For example, `br_table 1 0` becomes:
+  //
+  //   %zero = wasmssa.const 0 : i32
+  //   %case = wasmssa.eq %selector %zero : i32
+  //   wasmssa.branch_if %case to level 1 with args() else ^default
+  // ^default:
+  //   wasmssa.branch to level 0
+  //
+  // Equality on i32 bit patterns implements unsigned indexing and sends
+  // out-of-range selectors to the default. Function-label targets are returns,
+  // as for br and br_if.
+  for (uint32_t i = 0; i < *count; ++i) {
+    Value index = ConstOp::create(builder, loc, builder.getI32IntegerAttr(i));
+    Value condition = EqOp::create(builder, loc, selector->front(), index);
+    Block *current = builder.getBlock();
+    Region *region = current->getParent();
+    Block *next = builder.createBlock(region, region->end());
+    builder.setInsertionPointToEnd(current);
+    if (isa<FuncOp>(targets[i])) {
+      auto ifOp = IfOp::create(builder, loc, condition, ValueRange{}, next);
+      builder.setInsertionPointToStart(ifOp.createIfBlock());
+      ReturnOp::create(builder, loc, *arguments);
+    } else {
+      BranchIfOp::create(builder, loc, condition,
+                         builder.getUI32IntegerAttr(depths[i]), *arguments,
+                         next);
+    }
+    builder.setInsertionPointToStart(next);
+  }
+  if (isa<FuncOp>(targets.back()))
+    ReturnOp::create(builder, loc, *arguments);
+  else
+    BranchOp::create(builder, loc, builder.getUI32IntegerAttr(depths.back()),
+                     *arguments);
+  return ParsedInstruction{{}, InstructionFlow::NoFallthrough};
 }
 
 parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::returnOpCode>,
@@ -1242,6 +1371,15 @@ parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::select>,
   return ParsedInstruction{{selectOp.getResult()}};
 }
 
+parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::drop>, OpBuilder &,
+                    ExpressionParser::ExprParserProxy &exprParser) {
+  auto type = exprParser.peekOperandType(/*depth=*/0);
+  if (failed(type) || failed(exprParser.popOperands(*type)))
+    return failure();
+  // Discard the SSA result, not its producer: a load may still have to trap.
+  return ParsedInstruction{};
+}
+
 parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::localGet>,
                     OpBuilder &builder,
                     ExpressionParser::ExprParserProxy &exprParser) {
@@ -1273,6 +1411,37 @@ parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::globalGet>,
                                       globalVar.symbol);
 
   return ParsedInstruction{{globalOp.getResult()}};
+}
+
+parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::globalSet>,
+                    OpBuilder &builder,
+                    ExpressionParser::ExprParserProxy &exprParser) {
+  auto id = exprParser.parser().parseLiteral<uint32_t>();
+  Location loc = exprParser.getCurrentOpLoc();
+  if (failed(id))
+    return failure();
+  if (*id >= exprParser.symbols().globalSymbols.size())
+    return emitError(loc, "invalid global index: ") << *id;
+  auto global = exprParser.symbols().globalSymbols[*id];
+  auto value = exprParser.popOperands(global.globalType);
+  if (failed(value))
+    return failure();
+  GlobalSetOp::create(builder, loc, global.symbol, value->front());
+  return ParsedInstruction{};
+}
+
+parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::memorySize>,
+                    OpBuilder &builder,
+                    ExpressionParser::ExprParserProxy &exprParser) {
+  auto id = exprParser.parser().parseLiteral<uint32_t>();
+  Location loc = exprParser.getCurrentOpLoc();
+  if (failed(id))
+    return failure();
+  if (*id >= exprParser.symbols().memSymbols.size())
+    return emitError(loc, "invalid memory index: ") << *id;
+  auto size = MemorySizeOp::create(builder, loc, builder.getI32Type(),
+                                   exprParser.symbols().memSymbols[*id].symbol);
+  return ParsedInstruction{{size.getResult()}};
 }
 
 template <typename OpToCreate>
@@ -1341,6 +1510,82 @@ template <>
 inline Type buildLiteralType<double>(OpBuilder &builder) {
   return builder.getF64Type();
 }
+
+template <typename ValueT, unsigned Bytes, bool IsStore, bool IsSigned = false>
+parsed_inst_t parseMemoryAccess(OpBuilder &builder,
+                                ExpressionParser::ExprParserProxy &exprParser) {
+  Location loc = exprParser.getCurrentOpLoc();
+  auto alignment = exprParser.parser().parseLiteral<uint32_t>();
+  if (failed(alignment))
+    return failure();
+  // The baseline memory32 encoding has alignment followed by offset. Explicit
+  // memory-index flags require a different immediate layout; reject rather than
+  // interpreting such an index as an offset and silently accessing memory zero.
+  if (*alignment & 0x40)
+    return emitError(loc, "explicit memory-index access is not supported");
+  if (*alignment > 3 || (uint32_t(1) << *alignment) > Bytes)
+    return emitError(loc, "memory alignment exponent exceeds the access width");
+  auto offset = exprParser.parser().parseLiteral<uint32_t>();
+  if (failed(offset))
+    return failure();
+  if (exprParser.symbols().memSymbols.empty())
+    return emitError(loc, "memory access requires memory index 0");
+
+  Type valueType = buildLiteralType<ValueT>(builder);
+  SmallVector<Type> operandTypes{builder.getI32Type()};
+  if constexpr (IsStore)
+    operandTypes.push_back(valueType);
+  auto operands = exprParser.popOperands(operandTypes);
+  if (failed(operands))
+    return failure();
+  auto memory = exprParser.symbols().memSymbols.front().symbol;
+  auto offsetAttr = builder.getI64IntegerAttr(*offset);
+  auto alignmentAttr = builder.getI32IntegerAttr(*alignment);
+  auto bytesAttr = builder.getI32IntegerAttr(Bytes);
+  if constexpr (IsStore) {
+    StoreOp::create(builder, loc, memory, (*operands)[0], (*operands)[1],
+                    offsetAttr, alignmentAttr, bytesAttr);
+    return ParsedInstruction{};
+  } else {
+    auto load = LoadOp::create(builder, loc, valueType, memory,
+                               operands->front(), offsetAttr, alignmentAttr,
+                               bytesAttr, builder.getBoolAttr(IsSigned));
+    return ParsedInstruction{{load.getResult()}};
+  }
+}
+
+#define BUILD_MEMORY_ACCESS(OPCODE, TYPE, BYTES, STORE, SIGNED)                \
+  parsed_inst_t parse(OpCode<WasmBinaryEncoding::OpCode::OPCODE>,              \
+                      OpBuilder &builder,                                      \
+                      ExpressionParser::ExprParserProxy &exprParser) {         \
+    return parseMemoryAccess<TYPE, BYTES, STORE, SIGNED>(builder, exprParser); \
+  }
+
+BUILD_MEMORY_ACCESS(loadI32, int32_t, 4, false, false)
+BUILD_MEMORY_ACCESS(loadI64, int64_t, 8, false, false)
+BUILD_MEMORY_ACCESS(loadF32, float, 4, false, false)
+BUILD_MEMORY_ACCESS(loadF64, double, 8, false, false)
+BUILD_MEMORY_ACCESS(load8SI32, int32_t, 1, false, true)
+BUILD_MEMORY_ACCESS(load8UI32, int32_t, 1, false, false)
+BUILD_MEMORY_ACCESS(load16SI32, int32_t, 2, false, true)
+BUILD_MEMORY_ACCESS(load16UI32, int32_t, 2, false, false)
+BUILD_MEMORY_ACCESS(load8SI64, int64_t, 1, false, true)
+BUILD_MEMORY_ACCESS(load8UI64, int64_t, 1, false, false)
+BUILD_MEMORY_ACCESS(load16SI64, int64_t, 2, false, true)
+BUILD_MEMORY_ACCESS(load16UI64, int64_t, 2, false, false)
+BUILD_MEMORY_ACCESS(load32SI64, int64_t, 4, false, true)
+BUILD_MEMORY_ACCESS(load32UI64, int64_t, 4, false, false)
+BUILD_MEMORY_ACCESS(storeI32, int32_t, 4, true, false)
+BUILD_MEMORY_ACCESS(storeI64, int64_t, 8, true, false)
+BUILD_MEMORY_ACCESS(storeF32, float, 4, true, false)
+BUILD_MEMORY_ACCESS(storeF64, double, 8, true, false)
+BUILD_MEMORY_ACCESS(store8I32, int32_t, 1, true, false)
+BUILD_MEMORY_ACCESS(store16I32, int32_t, 2, true, false)
+BUILD_MEMORY_ACCESS(store8I64, int64_t, 1, true, false)
+BUILD_MEMORY_ACCESS(store16I64, int64_t, 2, true, false)
+BUILD_MEMORY_ACCESS(store32I64, int64_t, 4, true, false)
+
+#undef BUILD_MEMORY_ACCESS
 
 template <typename ValT,
           typename E = std::enable_if_t<std::is_arithmetic_v<ValT>>>
@@ -1929,9 +2174,9 @@ private:
 
 public:
   WasmBinaryParser(llvm::SourceMgr &sourceMgr, MLIRContext *ctx)
-      : builder{ctx}, ctx{ctx} {
-    ctx->getDiagEngine().registerHandler(
-        [this](Diagnostic &diag) { return peekDiag(diag); });
+      : builder{ctx}, ctx{ctx},
+        diagnosticHandler(ctx,
+                          [this](Diagnostic &diag) { return peekDiag(diag); }) {
     ctx->loadAllAvailableDialects();
     if (sourceMgr.getNumBuffers() != 1) {
       emitError(UnknownLoc::get(ctx), "one source file should be provided");
@@ -2027,6 +2272,10 @@ private:
   SectionRegistry registry;
   size_t firstInternalFuncID{0};
   bool isValid{true};
+  // Import can be followed by raising/verifying in the same context. Remove the
+  // handler with the parser so later errors never write through a dangling
+  // this.
+  ScopedDiagnosticHandler diagnosticHandler;
 };
 
 template <>

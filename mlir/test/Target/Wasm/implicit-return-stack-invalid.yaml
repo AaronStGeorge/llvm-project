@@ -1,0 +1,73 @@
+# Implicit fallthrough must consume the whole stack; explicit exits may discard it.
+# RUN: split-file %s %t
+# RUN: yaml2obj %t/void.yaml -o - | not mlir-translate --import-wasm 2>&1 | FileCheck %s --check-prefix=EXTRA
+# RUN: yaml2obj %t/i32.yaml -o - | not mlir-translate --import-wasm 2>&1 | FileCheck %s --check-prefix=EXTRA
+# EXTRA: error: extra values on operand stack at function end: 1
+# RUN: yaml2obj %t/exits.yaml -o - | mlir-translate --import-wasm | FileCheck %s --check-prefix=EXITS
+# EXITS-LABEL: wasmssa.func @func_0
+# EXITS: %[[RETURN:.*]] = wasmssa.const 2 : i32
+# EXITS-NEXT: wasmssa.return %[[RETURN]] : i32
+# EXITS-LABEL: wasmssa.func @func_1
+# EXITS: %[[BRANCH:.*]] = wasmssa.const 2 : i32
+# EXITS-NEXT: wasmssa.return %[[BRANCH]] : i32
+
+#--- void.yaml
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: []
+        ReturnTypes: []
+  - Type: FUNCTION
+    FunctionTypes: [0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        # i32.const 1; end leaves one unwanted value.
+        Body: 41010B
+
+#--- i32.yaml
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: []
+        ReturnTypes: [I32]
+  - Type: FUNCTION
+    FunctionTypes: [0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        # i32.const 1; i32.const 2; end leaves one value below the result.
+        Body: 410141020B
+
+#--- exits.yaml
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: []
+        ReturnTypes: [I32]
+  - Type: FUNCTION
+    FunctionTypes: [0, 0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        # return consumes 2 and discards the unused value 1.
+        Body: 410141020F0B
+      - Index: 1
+        Locals: []
+        # br to the function label consumes 2 and discards 1.
+        Body: 410141020C000B

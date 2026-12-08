@@ -1,4 +1,6 @@
+// Imported sign-extension widths are unsigned attributes and must raise safely.
 // RUN: yaml2obj %S/inputs/extend.yaml.wasm -o - | mlir-translate --import-wasm | FileCheck %s
+// RUN: yaml2obj %S/inputs/extend.yaml.wasm -o - | mlir-translate --import-wasm | mlir-opt --raise-wasm-mlir | FileCheck %s --check-prefix=RAISED
 
 /* Source code used to create this test:
 (module
@@ -37,6 +39,22 @@
 // CHECK:           %[[VAL_0:.*]] = wasmssa.const 10 : i32
 // CHECK:           %[[VAL_1:.*]] = wasmssa.extend_i32_s %[[VAL_0]] to i64
 // CHECK:           wasmssa.return %[[VAL_1]] : i64
+
+// RAISED-LABEL: func.func @func_2()
+// RAISED: arith.trunci {{.*}} : i32 to i8
+// RAISED: arith.extsi {{.*}} : i8 to i32
+// RAISED-LABEL: func.func @func_3()
+// RAISED: arith.trunci {{.*}} : i32 to i16
+// RAISED: arith.extsi {{.*}} : i16 to i32
+// RAISED-LABEL: func.func @func_4()
+// RAISED: arith.trunci {{.*}} : i64 to i8
+// RAISED: arith.extsi {{.*}} : i8 to i64
+// RAISED-LABEL: func.func @func_5()
+// RAISED: arith.trunci {{.*}} : i64 to i16
+// RAISED: arith.extsi {{.*}} : i16 to i64
+// RAISED-LABEL: func.func @func_6()
+// RAISED: arith.trunci {{.*}} : i64 to i32
+// RAISED: arith.extsi {{.*}} : i32 to i64
 
 // CHECK-LABEL:   wasmssa.func @func_1() -> i64 {
 // CHECK:           %[[VAL_0:.*]] = wasmssa.const 10 : i32

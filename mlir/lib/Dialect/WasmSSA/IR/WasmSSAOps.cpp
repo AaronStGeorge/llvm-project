@@ -19,6 +19,8 @@
 #include "mlir/Interfaces/FunctionImplementation.h"
 #include "llvm/Support/Casting.h"
 
+#include <cstdint>
+
 //===----------------------------------------------------------------------===//
 // TableGen'd op method definitions
 //===----------------------------------------------------------------------===//
@@ -326,23 +328,107 @@ LogicalResult GlobalOp::verify() {
 
 LogicalResult
 GlobalGetOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
-  // If the parent requires a constant context, verify that global.get is a
-  // constant as defined per the wasm standard.
-  if (!this->getOperation()
-           ->getParentWithTrait<ConstantExpressionInitializerOpTrait>())
-    return success();
   Operation *symTabOp = SymbolTable::getNearestSymbolTable(*this);
   StringRef referencedSymbol = getGlobal();
   Operation *definitionOp = symbolTable.lookupSymbolIn(
       symTabOp, StringAttr::get(this->getContext(), referencedSymbol));
   if (!definitionOp)
     return emitError() << "symbol @" << referencedSymbol << " is undefined";
+  Type globalType;
+  if (auto global = dyn_cast<GlobalOp>(definitionOp))
+    globalType = global.getType();
+  else if (auto globalImport = dyn_cast<GlobalImportOp>(definitionOp))
+    globalType = globalImport.getType();
+  else
+    return emitError() << "symbol @" << referencedSymbol
+                       << " is not a global symbol";
+  if (getGlobalVal().getType() != globalType)
+    return emitError(
+               "global.get result type does not match target global type: ")
+           << "expected " << globalType << " but got "
+           << getGlobalVal().getType();
+
+  // Initializers additionally require an imported immutable global. Ordinary
+  // reads still need the symbol and result-type checks above.
+  if (!this->getOperation()
+           ->getParentWithTrait<ConstantExpressionInitializerOpTrait>())
+    return success();
   auto definitionImport = dyn_cast<GlobalImportOp>(definitionOp);
   if (!definitionImport || definitionImport.getIsMutable()) {
     return emitError("global.get op is considered constant if it's referring "
                      "to a import.global symbol marked non-mutable");
   }
   return success();
+}
+
+// Linear-memory verification is shared across scalar access opcodes. Checking
+// the complete access here keeps malformed hand-written IR out of the raiser.
+static LogicalResult verifyMemoryLimits(Operation *op, LimitType limits) {
+  auto maximum = limits.getMax();
+  if (limits.getMin() > 65536 || (maximum && *maximum > 65536))
+    return op->emitOpError("memory32 limits must not exceed 65536 pages");
+  if (maximum && limits.getMin() > *maximum)
+    return op->emitOpError("memory minimum exceeds its maximum");
+  return success();
+}
+
+LogicalResult MemOp::verify() { return verifyMemoryLimits(*this, getLimits()); }
+
+LogicalResult MemImportOp::verify() {
+  return verifyMemoryLimits(*this, getLimits());
+}
+
+static LogicalResult verifyMemoryReference(Operation *op,
+                                           FlatSymbolRefAttr memory,
+                                           SymbolTableCollection &symbolTable) {
+  Operation *definition = symbolTable.lookupSymbolIn(
+      SymbolTable::getNearestSymbolTable(op), memory);
+  if (!definition)
+    return op->emitOpError("memory symbol ") << memory << " is undefined";
+  if (!isa<MemOp, MemImportOp>(definition))
+    return op->emitOpError("symbol ") << memory << " is not a memory symbol";
+  return success();
+}
+
+static LogicalResult verifyMemoryAccess(Operation *op, Type valueType,
+                                        int64_t bytes, int64_t offset,
+                                        int64_t alignment, bool isSigned) {
+  unsigned width = valueType.getIntOrFloatBitWidth() / 8;
+  if ((bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) || bytes > width ||
+      (isa<FloatType>(valueType) && bytes != width))
+    return op->emitOpError("invalid byte width for memory value type");
+  if (offset < 0 || static_cast<uint64_t>(offset) > UINT32_MAX)
+    return op->emitOpError("offset must be an unsigned 32-bit value");
+  if (alignment < 0 || alignment > 3 || (int64_t(1) << alignment) > bytes)
+    return op->emitOpError("alignment exponent exceeds the access width");
+  if (isSigned && (!isa<IntegerType>(valueType) || bytes == width))
+    return op->emitOpError("signed extension requires a narrow integer load");
+  return success();
+}
+
+LogicalResult LoadOp::verify() {
+  return verifyMemoryAccess(*this, getResult().getType(),
+                            getBytesAttr().getInt(), getOffsetAttr().getInt(),
+                            getAlignmentAttr().getInt(), getIsSigned());
+}
+
+LogicalResult LoadOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  return verifyMemoryReference(*this, getMemoryAttr(), symbolTable);
+}
+
+LogicalResult StoreOp::verify() {
+  return verifyMemoryAccess(*this, getValue().getType(),
+                            getBytesAttr().getInt(), getOffsetAttr().getInt(),
+                            getAlignmentAttr().getInt(), false);
+}
+
+LogicalResult StoreOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  return verifyMemoryReference(*this, getMemoryAttr(), symbolTable);
+}
+
+LogicalResult
+MemorySizeOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  return verifyMemoryReference(*this, getMemoryAttr(), symbolTable);
 }
 
 //===----------------------------------------------------------------------===//

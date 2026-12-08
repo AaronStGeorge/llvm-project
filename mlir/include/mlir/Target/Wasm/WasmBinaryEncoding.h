@@ -26,10 +26,12 @@ struct WasmBinaryEncoding {
     static constexpr std::byte elseOpCode{0x05};
     static constexpr std::byte branch{0x0C};
     static constexpr std::byte branchIf{0x0D};
+    static constexpr std::byte branchTable{0x0E};
     static constexpr std::byte returnOpCode{0x0F};
     static constexpr std::byte call{0x10};
 
     // Parametric instructions.
+    static constexpr std::byte drop{0x1A};
     static constexpr std::byte select{0x1B};
 
     // Locals, globals, constants.
@@ -37,6 +39,32 @@ struct WasmBinaryEncoding {
     static constexpr std::byte localSet{0x21};
     static constexpr std::byte localTee{0x22};
     static constexpr std::byte globalGet{0x23};
+    static constexpr std::byte globalSet{0x24};
+    // Scalar memory32 access instructions. Offsets are unsigned byte offsets.
+    static constexpr std::byte loadI32{0x28};
+    static constexpr std::byte loadI64{0x29};
+    static constexpr std::byte loadF32{0x2A};
+    static constexpr std::byte loadF64{0x2B};
+    static constexpr std::byte load8SI32{0x2C};
+    static constexpr std::byte load8UI32{0x2D};
+    static constexpr std::byte load16SI32{0x2E};
+    static constexpr std::byte load16UI32{0x2F};
+    static constexpr std::byte load8SI64{0x30};
+    static constexpr std::byte load8UI64{0x31};
+    static constexpr std::byte load16SI64{0x32};
+    static constexpr std::byte load16UI64{0x33};
+    static constexpr std::byte load32SI64{0x34};
+    static constexpr std::byte load32UI64{0x35};
+    static constexpr std::byte storeI32{0x36};
+    static constexpr std::byte storeI64{0x37};
+    static constexpr std::byte storeF32{0x38};
+    static constexpr std::byte storeF64{0x39};
+    static constexpr std::byte store8I32{0x3A};
+    static constexpr std::byte store16I32{0x3B};
+    static constexpr std::byte store8I64{0x3C};
+    static constexpr std::byte store16I64{0x3D};
+    static constexpr std::byte store32I64{0x3E};
+    static constexpr std::byte memorySize{0x3F};
     static constexpr std::byte constI32{0x41};
     static constexpr std::byte constI64{0x42};
     static constexpr std::byte constFP32{0x43};

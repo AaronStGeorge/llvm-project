@@ -1,0 +1,57 @@
+# Conditional branches to the implicit function label return only when taken.
+# RUN: yaml2obj %s -o - | mlir-translate --import-wasm | FileCheck %s
+# RUN: yaml2obj %s -o - | mlir-translate --import-wasm | mlir-opt --raise-wasm-mlir --mem2reg | FileCheck %s --check-prefix=RAISED
+
+# CHECK-LABEL: wasmssa.func @func_0
+# CHECK: %[[RESULT:.*]] = wasmssa.const 42 : i32
+# CHECK: %[[COND:.*]] = wasmssa.local_get
+# CHECK: wasmssa.if %[[COND]] : {
+# CHECK: wasmssa.return %[[RESULT]] : i32
+# CHECK: } > ^bb1
+# CHECK: ^bb1:
+# CHECK: wasmssa.add %[[RESULT]]
+# CHECK: wasmssa.return
+# CHECK-LABEL: wasmssa.func @func_1
+# CHECK: wasmssa.block : {
+# CHECK: wasmssa.if
+# CHECK: wasmssa.return
+# CHECK: wasmssa.add
+
+# RAISED-LABEL: func.func @func_0(
+# RAISED-SAME: %[[COND:.*]]: i32) -> i32
+# RAISED: %[[RESULT:.*]] = arith.constant 42 : i32
+# RAISED: %[[ZERO:.*]] = arith.constant 0 : i32
+# RAISED: %[[TAKE:.*]] = arith.cmpi ne, %[[COND]], %[[ZERO]] : i32
+# RAISED: cf.cond_br %[[TAKE]], ^bb1, ^bb2
+# RAISED: ^bb1:
+# RAISED: return %[[RESULT]] : i32
+# RAISED: ^bb2:
+# RAISED: arith.addi %[[RESULT]]
+# RAISED: return
+# RAISED-LABEL: func.func @func_1
+# RAISED: cf.cond_br
+# RAISED: return
+# RAISED: arith.addi
+
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: [I32]
+        ReturnTypes: [I32]
+  - Type: FUNCTION
+    FunctionTypes: [0, 0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        # i32.const 42; local.get 0; br_if 0; i32.const 1; i32.add; end
+        Body: 412A20000D0041016A0B
+      - Index: 1
+        Locals: []
+        # block (result i32); i32.const 42; local.get 0; br_if 1;
+        # i32.const 1; i32.add; end; end
+        Body: 027F412A20000D0141016A0B0B

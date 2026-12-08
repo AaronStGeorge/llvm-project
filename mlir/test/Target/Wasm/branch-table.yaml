@@ -1,0 +1,89 @@
+# Branch tables preserve payloads, duplicate labels, defaults and function returns.
+# RUN: yaml2obj %s -o - | mlir-translate --import-wasm | FileCheck %s
+# RUN: yaml2obj %s -o - | mlir-translate --import-wasm | mlir-opt --raise-wasm-mlir --mem2reg | FileCheck %s --check-prefix=RAISED
+
+# CHECK-LABEL: wasmssa.func @func_0
+# CHECK: wasmssa.block : {
+# CHECK: wasmssa.block : {
+# CHECK: %[[VALUE:.*]] = wasmssa.local_get
+# CHECK: %[[SELECTOR:.*]] = wasmssa.local_get
+# CHECK: %[[ZERO:.*]] = wasmssa.const 0 : i32
+# CHECK: %[[CASE0:.*]] = wasmssa.eq %[[SELECTOR]] %[[ZERO]] : i32
+# CHECK: wasmssa.branch_if %[[CASE0]] to level 0 with args(%[[VALUE]] : i32)
+# CHECK: %[[ONE:.*]] = wasmssa.const 1 : i32
+# CHECK: %[[CASE1:.*]] = wasmssa.eq %[[SELECTOR]] %[[ONE]] : i32
+# CHECK: wasmssa.branch_if %[[CASE1]] to level 1 with args(%[[VALUE]] : i32)
+# CHECK: %[[TWO:.*]] = wasmssa.const 2 : i32
+# CHECK: %[[CASE2:.*]] = wasmssa.eq %[[SELECTOR]] %[[TWO]] : i32
+# CHECK: wasmssa.branch_if %[[CASE2]] to level 0 with args(%[[VALUE]] : i32)
+# CHECK: wasmssa.branch to level 1 with args(%[[VALUE]] : i32)
+# CHECK-LABEL: wasmssa.func @func_1
+# CHECK: wasmssa.if
+# CHECK: wasmssa.return
+# CHECK: wasmssa.branch_if {{.*}} to level 0
+# CHECK: wasmssa.return
+# CHECK-LABEL: wasmssa.func @func_2
+# CHECK-NOT: wasmssa.eq
+# CHECK: wasmssa.return
+# CHECK-LABEL: wasmssa.func @func_3
+# CHECK: wasmssa.branch_if {{.*}} to level 0 with args({{.*}} : i32, i32)
+# CHECK: wasmssa.return {{.*}} : i32, i32
+
+# RAISED-LABEL: func.func @func_0
+# RAISED: arith.cmpi eq
+# RAISED: cf.cond_br
+# RAISED: arith.cmpi eq
+# RAISED: cf.cond_br
+# RAISED: arith.cmpi eq
+# RAISED: cf.cond_br
+# RAISED: cf.br
+# RAISED-LABEL: func.func @func_1
+# RAISED: cf.cond_br
+# RAISED: return
+# RAISED: cf.cond_br
+# RAISED: return
+# RAISED-LABEL: func.func @func_2
+# RAISED-NOT: cf.cond_br
+# RAISED: return
+# RAISED-LABEL: func.func @func_3
+# RAISED: cf.cond_br
+# RAISED: return {{.*}} : i32, i32
+
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: [I32, I32]
+        ReturnTypes: [I32]
+      - Index: 1
+        ParamTypes: [I32, I32, I32]
+        ReturnTypes: [I32, I32]
+      - Index: 2
+        ParamTypes: []
+        ReturnTypes: [I32, I32]
+  - Type: FUNCTION
+    FunctionTypes: [0, 0, 0, 1]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        # block(result i32); block(result i32); local.get 1; local.get 0;
+        # br_table 0 1 0 1; end; i32.const 1; i32.add; end; end
+        Body: 027F027F200120000E03000100010B41016A0B0B
+      - Index: 1
+        Locals: []
+        # block(result i32); local.get 1; local.get 0; br_table 1 0 1;
+        # end; i32.const 1; i32.add; end
+        Body: 027F200120000E020100010B41016A0B
+      - Index: 2
+        Locals: []
+        # local.get 1; local.get 0; br_table 0; end (empty table).
+        Body: 200120000E00000B
+      - Index: 3
+        Locals: []
+        # block(type 2); local.get 1; local.get 2; local.get 0;
+        # br_table 0 1; end; end (two-value payload, function default).
+        Body: 02022001200220000E0100010B0B

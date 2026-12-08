@@ -1,0 +1,142 @@
+# Reject malformed branch tables before constructing any control-flow edges.
+# RUN: split-file %s %t
+# RUN: yaml2obj %t/depth.yaml -o - | not mlir-translate --import-wasm 2>&1 | FileCheck %s --check-prefix=DEPTH
+# DEPTH: error: invalid branch table label depth: 1
+# RUN: yaml2obj %t/case-depth.yaml -o - | not mlir-translate --import-wasm 2>&1 | FileCheck %s --check-prefix=CASE_DEPTH
+# CASE_DEPTH: error: invalid branch table label depth: 1
+# RUN: yaml2obj %t/types.yaml -o - | not mlir-translate --import-wasm 2>&1 | FileCheck %s --check-prefix=TYPES
+# TYPES: error: branch table targets have different payload types
+# RUN: yaml2obj %t/arity.yaml -o - | not mlir-translate --import-wasm 2>&1 | FileCheck %s --check-prefix=ARITY
+# ARITY: error: branch table targets have different payload types
+# RUN: yaml2obj %t/selector.yaml -o - | not mlir-translate --import-wasm 2>&1 | FileCheck %s --check-prefix=SELECTOR
+# SELECTOR: error: invalid operand type on stack
+# RUN: yaml2obj %t/payload.yaml -o - | not mlir-translate --import-wasm 2>&1 | FileCheck %s --check-prefix=PAYLOAD
+# PAYLOAD: error: operand stack underflow
+# RUN: yaml2obj %t/truncated.yaml -o - | not mlir-translate --import-wasm 2>&1 | FileCheck %s --check-prefix=TRUNCATED
+# TRUNCATED: error: malformed uleb128, extends past end
+
+#--- depth.yaml
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: [I32]
+        ReturnTypes: [I32]
+  - Type: FUNCTION
+    FunctionTypes: [0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        Body: 20000E00010B
+
+#--- case-depth.yaml
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: [I32]
+        ReturnTypes: [I32]
+  - Type: FUNCTION
+    FunctionTypes: [0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        Body: 20000E0101000B
+
+#--- types.yaml
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: [I32]
+        ReturnTypes: [I32]
+  - Type: FUNCTION
+    FunctionTypes: [0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        Body: 027E20000E0100010B0B
+
+#--- arity.yaml
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: [I32]
+        ReturnTypes: [I32]
+  - Type: FUNCTION
+    FunctionTypes: [0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        Body: 024020000E0100010B0B
+
+#--- selector.yaml
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: [I32]
+        ReturnTypes: [I32]
+  - Type: FUNCTION
+    FunctionTypes: [0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        Body: 42000E00000B
+
+#--- payload.yaml
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: [I32]
+        ReturnTypes: [I32]
+  - Type: FUNCTION
+    FunctionTypes: [0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        Body: 20000E00000B
+
+#--- truncated.yaml
+--- !WASM
+FileHeader:
+  Version: 0x1
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: [I32]
+        ReturnTypes: [I32]
+  - Type: FUNCTION
+    FunctionTypes: [0]
+  - Type: CODE
+    Functions:
+      - Index: 0
+        Locals: []
+        Body: 20000E01
